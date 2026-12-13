@@ -215,8 +215,28 @@ class ContentEngine:
     PROTOCOL_PATTERN = re.compile(r'(?:vmess|vless|trojan|ss|tuic|hysteria2?|http|https)://[^\s<>"\)\]]+', re.IGNORECASE)
     MTPROTO_PATTERN = re.compile(r'https://t\.me/proxy\?[^\s<>"\)\]]+', re.IGNORECASE)
     MENTION_CLEANER = re.compile(r'@[a-zA-Z0-9_]+')
+    MD_LINK_CLEANER = re.compile(r'\[[^\]]*\]\([^)]*\)')
+    MD_FORMAT_CLEANER = re.compile(r'\*\*|__|`')
     URL_CLEANER = re.compile(r'https?://\S+|www\.\S+', re.IGNORECASE)
     ASCII_TOKEN_RE = re.compile(r'[A-Za-z0-9_]+')
+    HAS_WORD_CHAR_RE = re.compile(r'[A-Za-z0-9\u0600-\u06FF]')
+    PROMO_POST_KEYWORDS = (
+        'beshcanbot',
+        'تعرفه سرویس',
+        'اشتراک تست رایگان',
+        'خرید، تمدید',
+        'خرید و تمدید',
+        'محدودیت زمان و تعداد کاربر',
+        'محدودیت زمانی داری',
+    )
+    PROMO_LINE_KEYWORDS = (
+        'sabznetbot',
+        'beshcanbot',
+        'کانفیگ اختصاصی',
+        'مخصوص نت ملی',
+        'نت ملی',
+        '| اخبار',
+    )
 
     @staticmethod
     def sanitize_text(text: str) -> str:
@@ -255,8 +275,15 @@ class ContentEngine:
     @classmethod
     def clean_news(cls, text: str, blacklist: tuple) -> str:
         if not text: return None
+        lowered = text.lower()
+        if any(kw in lowered for kw in cls.PROMO_POST_KEYWORDS):
+            return None
+
+        text = cls.MD_LINK_CLEANER.sub('', text)
         text = cls.URL_CLEANER.sub('', text)
         text = cls.MENTION_CLEANER.sub('', text)
+        text = cls.MD_FORMAT_CLEANER.sub('', text)
+
         for bad in blacklist:
             if not bad or bad in ('http', 'www.', '@'):
                 continue
@@ -264,9 +291,28 @@ class ContentEngine:
                 text = re.sub(rf'\b{re.escape(bad)}\b', '', text, flags=re.IGNORECASE)
             else:
                 text = re.sub(re.escape(bad), '', text, flags=re.IGNORECASE)
-        text = re.sub(r'\n{3,}', '\n\n', text).strip()
-        if not text or len(text.strip()) == 0: return None
-        return text
+
+        cleaned_lines = []
+        for raw_line in text.splitlines():
+            line = re.sub(r'[ \t]{2,}', ' ', raw_line).strip()
+            if not line:
+                if cleaned_lines and cleaned_lines[-1] != '':
+                    cleaned_lines.append('')
+                continue
+            line_norm = line.lower()
+            if any(pk in line_norm for pk in cls.PROMO_LINE_KEYWORDS):
+                continue
+            if not cls.HAS_WORD_CHAR_RE.search(line):
+                continue
+            cleaned_lines.append(line)
+
+        while cleaned_lines and cleaned_lines[-1] == '':
+            cleaned_lines.pop()
+
+        result = '\n'.join(cleaned_lines).strip()
+        if not result:
+            return None
+        return result
 
     @staticmethod
     def get_emoji(text: str) -> str:
@@ -553,11 +599,13 @@ class PipelineManager:
     @classmethod
     def _build_news_caption(cls, emoji: str, header: str, body: str, sig: str, max_len: int) -> str:
         prefix = f"<b>{emoji} "
-        mid = "</b>\n\n"
+        mid = "</b>\n\n" if body.strip() else "</b>"
         overhead = len(prefix) + len(mid) + len(sig)
         safe_header = cls._fit_escaped(header, max_len - overhead)
         body_budget = max_len - overhead - len(safe_header)
         safe_body = cls._fit_escaped(body, body_budget)
+        if not safe_body and mid != "</b>":
+            mid = "</b>"
         return f"{prefix}{safe_header}{mid}{safe_body}{sig}"
 
     async def _publish_news_item(self, item):
