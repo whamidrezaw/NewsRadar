@@ -10,10 +10,13 @@ Features:
 """
 
 import os
+import sys
+import json
 import asyncio
 import logging
 import re
 import hashlib
+import html
 import random
 import time
 from dataclasses import dataclass, field
@@ -24,7 +27,7 @@ import motor.motor_asyncio
 import pymongo.errors
 from telethon import TelegramClient, events, errors
 from telethon.sessions import StringSession
-from telethon.tl.types import MessageMediaWebPage
+from telethon.tl.types import MessageMediaPhoto, MessageMediaDocument
 
 # وب‌سرور برای زنده نگه داشتن در Render
 try:
@@ -35,6 +38,11 @@ except ImportError:
 # ============================================================================
 # 1. LOGGING & METRICS
 # ============================================================================
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
     level=logging.INFO
@@ -46,27 +54,39 @@ class TelegramLogHandler(logging.Handler):
     """
     این کلاس لاگ‌های مهم را به کانال تلگرام ارسال می‌کند.
     """
-    def __init__(self, client, chat_id):
+    def __init__(self, client, chat_id, is_flood_active=None):
         super().__init__()
         self.client = client
         self.chat_id = chat_id
+        self.is_flood_active = is_flood_active
+
+    @staticmethod
+    def _consume_task_exception(task: asyncio.Task) -> None:
+        if not task.cancelled():
+            task.exception()
 
     def emit(self, record):
         # جلوگیری از ارسال لاگ‌های خود کتابخانه Telethon (برای جلوگیری از لوپ)
         if "telethon" in record.name.lower(): return
-        
+        if self.is_flood_active and self.is_flood_active(): return
+
         try:
+            loop = asyncio.get_running_loop()
             msg = self.format(record)
             # ارسال پیام به صورت Task جداگانه تا سرعت برنامه اصلی گرفته نشود
             if self.client.is_connected():
-                asyncio.create_task(
+                safe_msg = html.escape(msg, quote=False)
+                task = loop.create_task(
                     self.client.send_message(
                         self.chat_id, 
-                        f"<code>{msg}</code>", 
+                        f"<code>{safe_msg}</code>", 
                         parse_mode='html'
                     )
                 )
-        except:
+                task.add_done_callback(self._consume_task_exception)
+        except RuntimeError:
+            pass
+        except Exception:
             # اگر خطایی در ارسال لاگ بود، نادیده بگیر تا برنامه متوقف نشود
             pass
 
@@ -88,9 +108,8 @@ class Config:
     DUPLICATE_TTL: int = 86400 * 3
     
     # === تنظیمات لاگ تلگرام ===
-    # آیدی کانال لاگ خود را اینجا وارد کنید (مثال: -100123456789)
-    # اکانت ربات باید در این کانال ادمین باشد
-    LOG_CHANNEL_ID: int = -1003821386891  # <--- اینجا را تغییر دهید
+    # آیدی کانال لاگ را در Environment Variable با نام LOG_CHANNEL_ID ست کنید (0 = غیرفعال)
+    LOG_CHANNEL_ID: int = 0
     
     # ⚠️ مهم: شناسه (ID) عددی کانال‌های خود را اینجا وارد کنید
     NEWS_SOURCES: Dict[int, str] = field(default_factory=lambda: {
@@ -120,25 +139,73 @@ class Config:
     SIG_NEWS = "\n\n📡 <b>رادار اخبار</b>\n🆔 @NewsRadar_hub"
     SIG_PROXY = "\n\n🔐 <b>کانفیگ اختصاصی</b>\n🆔 @NewsRadar_hub"
 
+    @staticmethod
+    def _parse_sources_env(env_name: str) -> Dict[int, str] | None:
+        raw = (os.getenv(env_name) or "").strip()
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as e:
+            raise RuntimeError(f"CRITICAL CONFIG ERROR: '{env_name}' is not valid JSON: {e}") from e
+        if not isinstance(parsed, dict):
+            raise RuntimeError(f"CRITICAL CONFIG ERROR: '{env_name}' must be a JSON object mapping channel IDs to names.")
+        try:
+            return {int(k): str(v) for k, v in parsed.items()}
+        except (TypeError, ValueError) as e:
+            raise RuntimeError(f"CRITICAL CONFIG ERROR: '{env_name}' keys must be integer channel IDs: {e}") from e
+
     @classmethod
     def from_env(cls):
-        target = os.getenv("TARGET_CHANNEL", "")
-        try: target = int(target)
-        except: pass 
-        
-        # تلاش برای خواندن کانال لاگ از Environment Variables
-        log_channel = os.getenv("LOG_CHANNEL_ID", "")
-        try: log_channel = int(log_channel)
-        except: log_channel = None # اگر ست نشده بود، نادیده بگیر
+        target_raw = (os.getenv("TARGET_CHANNEL") or "").strip()
+        if not target_raw:
+            raise RuntimeError("CRITICAL CONFIG ERROR: 'TARGET_CHANNEL' is missing or blank.")
+        try:
+            target: int | str = int(target_raw)
+        except ValueError:
+            target = target_raw
+        if target == 0:
+            raise RuntimeError("CRITICAL CONFIG ERROR: 'TARGET_CHANNEL' must not be 0.")
 
-        return cls(
-            API_ID=int(os.getenv("TELEGRAM_API_ID", "0")),
-            API_HASH=os.getenv("TELEGRAM_API_HASH", ""),
-            STRING_SESSION=os.getenv("STRING_SESSION", ""),
-            TARGET_CHANNEL=target,
-            MONGO_URI=os.getenv("MONGO_URI", "mongodb://localhost:27017"),
-            LOG_CHANNEL_ID=log_channel if log_channel else cls.LOG_CHANNEL_ID
-        )
+        api_id_raw = (os.getenv("TELEGRAM_API_ID") or "").strip()
+        try:
+            api_id = int(api_id_raw)
+        except ValueError:
+            api_id = 0
+        if api_id <= 0:
+            raise RuntimeError("CRITICAL CONFIG ERROR: 'TELEGRAM_API_ID' must be a positive integer.")
+
+        api_hash = (os.getenv("TELEGRAM_API_HASH") or "").strip()
+        if not api_hash:
+            raise RuntimeError("CRITICAL CONFIG ERROR: 'TELEGRAM_API_HASH' is missing or blank.")
+
+        string_session = (os.getenv("STRING_SESSION") or "").strip()
+        if not string_session:
+            raise RuntimeError("CRITICAL CONFIG ERROR: 'STRING_SESSION' is missing or blank.")
+
+        # تلاش برای خواندن کانال لاگ از Environment Variables
+        log_channel_raw = (os.getenv("LOG_CHANNEL_ID") or "").strip()
+        try:
+            log_channel = int(log_channel_raw) if log_channel_raw else None
+        except ValueError:
+            log_channel = None
+
+        kwargs: Dict[str, Any] = {
+            "API_ID": api_id,
+            "API_HASH": api_hash,
+            "STRING_SESSION": string_session,
+            "TARGET_CHANNEL": target,
+            "MONGO_URI": os.getenv("MONGO_URI", "mongodb://localhost:27017"),
+            "LOG_CHANNEL_ID": log_channel if log_channel is not None else cls.LOG_CHANNEL_ID,
+        }
+        news_override = cls._parse_sources_env("NEWS_SOURCES_JSON")
+        if news_override is not None:
+            kwargs["NEWS_SOURCES"] = news_override
+        proxy_override = cls._parse_sources_env("PROXY_SOURCES_JSON")
+        if proxy_override is not None:
+            kwargs["PROXY_SOURCES"] = proxy_override
+
+        return cls(**kwargs)
 
 # ============================================================================
 # 3. CONTENT ENGINE
@@ -148,6 +215,8 @@ class ContentEngine:
     PROTOCOL_PATTERN = re.compile(r'(?:vmess|vless|trojan|ss|tuic|hysteria2?|http|https)://[^\s<>"\)\]]+', re.IGNORECASE)
     MTPROTO_PATTERN = re.compile(r'https://t\.me/proxy\?[^\s<>"\)\]]+', re.IGNORECASE)
     MENTION_CLEANER = re.compile(r'@[a-zA-Z0-9_]+')
+    URL_CLEANER = re.compile(r'https?://\S+|www\.\S+', re.IGNORECASE)
+    ASCII_TOKEN_RE = re.compile(r'[A-Za-z0-9_]+')
 
     @staticmethod
     def sanitize_text(text: str) -> str:
@@ -186,9 +255,15 @@ class ContentEngine:
     @classmethod
     def clean_news(cls, text: str, blacklist: tuple) -> str:
         if not text: return None
-        for bad in blacklist:
-            if bad in text: text = text.replace(bad, "")
+        text = cls.URL_CLEANER.sub('', text)
         text = cls.MENTION_CLEANER.sub('', text)
+        for bad in blacklist:
+            if not bad or bad in ('http', 'www.', '@'):
+                continue
+            if cls.ASCII_TOKEN_RE.fullmatch(bad):
+                text = re.sub(rf'\b{re.escape(bad)}\b', '', text, flags=re.IGNORECASE)
+            else:
+                text = re.sub(re.escape(bad), '', text, flags=re.IGNORECASE)
         text = re.sub(r'\n{3,}', '\n\n', text).strip()
         if not text or len(text.strip()) == 0: return None
         return text
@@ -206,13 +281,30 @@ class ContentEngine:
 # ============================================================================
 class Database:
     def __init__(self, uri: str):
-        self.client = motor.motor_asyncio.AsyncIOMotorClient(uri)
+        self.client = motor.motor_asyncio.AsyncIOMotorClient(
+            uri,
+            serverSelectionTimeoutMS=5000,
+            connectTimeoutMS=5000,
+        )
         self.db = self.client.newsradar_v9
         self.history = self.db.history
 
-    async def initialize(self):
-        await self.history.create_index("created_at", expireAfterSeconds=Config.DUPLICATE_TTL)
+    async def initialize(self, duplicate_ttl: int = Config.DUPLICATE_TTL):
+        try:
+            await self.history.create_index("created_at", expireAfterSeconds=duplicate_ttl)
+        except pymongo.errors.OperationFailure as e:
+            if getattr(e, "code", None) == 85:
+                await self.db.command(
+                    "collMod",
+                    self.history.name,
+                    index={"keyPattern": {"created_at": 1}, "expireAfterSeconds": duplicate_ttl},
+                )
+            else:
+                raise
         await self.history.create_index("content_hash", unique=True)
+
+    def close(self):
+        self.client.close()
 
     async def save_if_new(self, content_hash: str, source: str) -> bool:
         try:
@@ -252,6 +344,7 @@ class PipelineManager:
         
         # Discovery Cache with Simple Memory Limit
         self.discovery_cache: Set[int] = set()
+        self._tasks: List[asyncio.Task] = []
 
     # --- Ingestion (Zero Latency) ---
     async def ingest(self, payload: Dict[str, Any]):
@@ -269,14 +362,21 @@ class PipelineManager:
         
         # 1. DB Worker Pool (Parallel)
         for i in range(self.config.DB_WORKER_COUNT):
-            asyncio.create_task(self._safe_runner(self._db_processor, f"DB_Worker_{i}"))
+            self._tasks.append(asyncio.create_task(self._safe_runner(self._db_processor, f"DB_Worker_{i}")))
             
         # 2. Publishers
-        asyncio.create_task(self._safe_runner(self._fast_publisher, "Fast_Publisher"))
-        asyncio.create_task(self._safe_runner(self._slow_publisher, "Slow_Publisher"))
+        self._tasks.append(asyncio.create_task(self._safe_runner(self._fast_publisher, "Fast_Publisher")))
+        self._tasks.append(asyncio.create_task(self._safe_runner(self._slow_publisher, "Slow_Publisher")))
         
         # 3. Metrics Monitor
-        asyncio.create_task(self._safe_runner(self._monitor_metrics, "Metrics_Monitor"))
+        self._tasks.append(asyncio.create_task(self._safe_runner(self._monitor_metrics, "Metrics_Monitor")))
+
+    async def stop(self):
+        for task in self._tasks:
+            task.cancel()
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+        self._tasks.clear()
 
     async def _safe_runner(self, func, name):
         """Immortal Runner with Jitter"""
@@ -355,23 +455,41 @@ class PipelineManager:
                 await asyncio.sleep(wait_time)
 
         retries = 3
+        flood_retries = 3
+        permanent_errors = tuple(
+            err for err in (
+                getattr(errors, "BadRequestError", None),
+                getattr(errors, "ChatWriteForbiddenError", None),
+                getattr(errors, "MediaCaptionTooLongError", None),
+                getattr(errors, "MessageTooLongError", None),
+            )
+            if isinstance(err, type) and issubclass(err, BaseException)
+        )
         while retries > 0:
             try:
                 return await self.client.send_message(*args, **kwargs)
             
             except errors.FloodWaitError as e:
                 # Critical: Must respect Telegram
-                logger.critical(f"🌊 GLOBAL FLOODWAIT HIT: {e.seconds}s. Locking all workers.")
+                flood_retries -= 1
                 async with self.global_flood_lock:
                     self.flood_cooldown = time.time() + e.seconds + 2
+                logger.critical(f"🌊 GLOBAL FLOODWAIT HIT: {e.seconds}s. Locking all workers.")
+                if flood_retries <= 0:
+                    logger.error("❌ Aborting send after max FloodWait retries.")
+                    return None
                 await asyncio.sleep(e.seconds + 2)
-                # No retry decrement on FloodWait, we wait and retry
             
+            except permanent_errors as e:
+                logger.error(f"❌ Permanent Send Error (no retry): {e}")
+                return None
+
             except Exception as e:
                 # Retryable Network/Server Errors
                 logger.error(f"⚠️ Send Error (Retry {retries}/3): {e}")
-                await asyncio.sleep(1.5)
                 retries -= 1
+                if retries > 0:
+                    await asyncio.sleep(1.5)
                 
         logger.error("❌ Failed to send message after retries.")
         return None
@@ -381,13 +499,16 @@ class PipelineManager:
         while True:
             item = await self.fast_publish_queue.get()
             try:
+                sent = None
                 if item['type'] == 'proxy_text':
-                    txt = f"🔑 <b>Connect to Freedom</b>\n\n<code>{item['content']}</code>{self.config.SIG_PROXY}"
-                    await self._safe_send(self.config.TARGET_CHANNEL, txt, parse_mode='html', link_preview=False)
+                    safe_content = html.escape(item['content'], quote=False)
+                    txt = f"🔑 <b>Connect to Freedom</b>\n\n<code>{safe_content}</code>{self.config.SIG_PROXY}"
+                    sent = await self._safe_send(self.config.TARGET_CHANNEL, txt, parse_mode='html', link_preview=False)
                 elif item['type'] == 'news':
-                    await self._publish_news_item(item)
+                    sent = await self._publish_news_item(item)
                 
-                self.metrics["published"] += 1
+                if sent:
+                    self.metrics["published"] += 1
                 await asyncio.sleep(random.uniform(0.8, 1.5))
             finally:
                 self.fast_publish_queue.task_done()
@@ -396,16 +517,48 @@ class PipelineManager:
         while True:
             item = await self.slow_publish_queue.get()
             try:
+                sent = None
                 if item['type'] == 'proxy_file':
-                    caption = f"📁 <b>Config File</b>\nSource: {item['source']}{self.config.SIG_PROXY}"
-                    await self._safe_send(self.config.TARGET_CHANNEL, message=caption, file=item['msg_obj'].media, parse_mode='html')
+                    safe_source = html.escape(str(item['source']), quote=False)
+                    caption = f"📁 <b>Config File</b>\nSource: {safe_source}{self.config.SIG_PROXY}"
+                    sent = await self._safe_send(self.config.TARGET_CHANNEL, message=caption, file=item['msg_obj'].media, parse_mode='html')
                 elif item['type'] == 'news':
-                    await self._publish_news_item(item)
+                    sent = await self._publish_news_item(item)
                 
-                self.metrics["published"] += 1
+                if sent:
+                    self.metrics["published"] += 1
                 await asyncio.sleep(random.uniform(2.5, 5.0))
             finally:
                 self.slow_publish_queue.task_done()
+
+    @staticmethod
+    def _fit_escaped(raw: str, budget: int) -> str:
+        if budget <= 0:
+            return ""
+        escaped = html.escape(raw, quote=False)
+        if len(escaped) <= budget:
+            return escaped
+        lo, hi = 0, len(raw)
+        best = ""
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            candidate = html.escape(raw[:mid] + "…", quote=False)
+            if len(candidate) <= budget:
+                best = candidate
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        return best
+
+    @classmethod
+    def _build_news_caption(cls, emoji: str, header: str, body: str, sig: str, max_len: int) -> str:
+        prefix = f"<b>{emoji} "
+        mid = "</b>\n\n"
+        overhead = len(prefix) + len(mid) + len(sig)
+        safe_header = cls._fit_escaped(header, max_len - overhead)
+        body_budget = max_len - overhead - len(safe_header)
+        safe_body = cls._fit_escaped(body, body_budget)
+        return f"{prefix}{safe_header}{mid}{safe_body}{sig}"
 
     async def _publish_news_item(self, item):
         text = item['text']
@@ -413,13 +566,14 @@ class PipelineManager:
         emoji = ContentEngine.get_emoji(text)
         header = text.split('\n')[0]
         body = '\n'.join(text.split('\n')[1:])
-        caption = f"<b>{emoji} {header}</b>\n\n{body}{self.config.SIG_NEWS}"
-        
-        valid_media = msg_obj.media and not isinstance(msg_obj.media, MessageMediaWebPage)
+
+        valid_media = isinstance(msg_obj.media, (MessageMediaPhoto, MessageMediaDocument))
+        max_len = 1024 if valid_media else 4096
+        caption = self._build_news_caption(emoji, header, body, self.config.SIG_NEWS, max_len)
+
         if valid_media:
-            await self._safe_send(self.config.TARGET_CHANNEL, message=caption, file=msg_obj.media, parse_mode='html')
-        else:
-            await self._safe_send(self.config.TARGET_CHANNEL, caption, parse_mode='html', link_preview=False)
+            return await self._safe_send(self.config.TARGET_CHANNEL, message=caption, file=msg_obj.media, parse_mode='html')
+        return await self._safe_send(self.config.TARGET_CHANNEL, caption, parse_mode='html', link_preview=False)
 
     # --- Observability ---
     async def _monitor_metrics(self):
@@ -445,125 +599,112 @@ class PipelineManager:
 # ============================================================================
 # 6. MAIN CONTROLLER
 # ============================================================================
-backfill_done = asyncio.Event()
+def _build_payloads_for_message(config: Config, chat_id: int, msg: Any) -> List[Dict[str, Any]]:
+    payloads: List[Dict[str, Any]] = []
+    if chat_id in config.PROXY_SOURCES:
+        proxy_payload: Dict[str, Any] = {
+            'source': config.PROXY_SOURCES[chat_id],
+            'text': msg.text or "",
+            'msg_obj': msg,
+            'type': 'raw_proxy',
+        }
+        if msg.file and msg.file.name:
+            if any(msg.file.name.lower().endswith(ext) for ext in config.PROXY_FILE_EXTENSIONS):
+                proxy_payload['file_name'] = msg.file.name.lower()
+                proxy_payload['file_size'] = msg.file.size
+        payloads.append(proxy_payload)
+
+    if chat_id in config.NEWS_SOURCES:
+        payloads.append({
+            'source': config.NEWS_SOURCES[chat_id],
+            'text': msg.text or "",
+            'msg_obj': msg,
+            'type': 'raw_news',
+            'is_heavy': bool(msg.video or msg.gif),
+        })
+    return payloads
+
 
 async def main():
     config = Config.from_env()
     db = Database(config.MONGO_URI)
-    await db.initialize()
-    
     client = TelegramClient(StringSession(config.STRING_SESSION), config.API_ID, config.API_HASH)
     pipeline = PipelineManager(client, config, db)
-    
-    await client.start()
-    
-    # ------------------------------------------------------------
-    # فعال‌سازی لاگ تلگرام (بخش جدید)
-    # ------------------------------------------------------------
-    if config.LOG_CHANNEL_ID:
-        try:
-            tg_handler = TelegramLogHandler(client, config.LOG_CHANNEL_ID)
-            tg_handler.setLevel(logging.INFO) # فقط لاگ‌های مهم و اطلاعاتی
-            formatter = logging.Formatter('<b>%(levelname)s</b>: %(message)s')
-            tg_handler.setFormatter(formatter)
-            logger.addHandler(tg_handler)
-            logger.info(f"✅ لاگ‌های سیستم به کانال {config.LOG_CHANNEL_ID} متصل شد.")
-        except Exception as e:
-            print(f"خطا در اتصال لاگ تلگرام: {e}")
-    # ------------------------------------------------------------
 
-    await pipeline.start_processors()
+    try:
+        await db.initialize(config.DUPLICATE_TTL)
+        await client.start()
 
-    logger.info("⏳ Starting Backfill...")
-    one_hour_ago = datetime.now(timezone.utc) - timedelta(hours=1)
-    
-    all_source_ids = list(config.NEWS_SOURCES.keys()) + list(config.PROXY_SOURCES.keys())
-    
-    if not all_source_ids: logger.warning("⚠️ No IDs in Config! Discovery Mode Active.")
+        # ------------------------------------------------------------
+        # فعال‌سازی لاگ تلگرام (بخش جدید)
+        # ------------------------------------------------------------
+        if config.LOG_CHANNEL_ID:
+            try:
+                tg_handler = TelegramLogHandler(
+                    client,
+                    config.LOG_CHANNEL_ID,
+                    is_flood_active=lambda: time.time() < pipeline.flood_cooldown,
+                )
+                tg_handler.setLevel(logging.INFO) # فقط لاگ‌های مهم و اطلاعاتی
+                formatter = logging.Formatter('<b>%(levelname)s</b>: %(message)s')
+                tg_handler.setFormatter(formatter)
+                logger.addHandler(tg_handler)
+                logger.info(f"✅ لاگ‌های سیستم به کانال {config.LOG_CHANNEL_ID} متصل شد.")
+            except Exception as e:
+                print(f"خطا در اتصال لاگ تلگرام: {e}")
+        # ------------------------------------------------------------
 
-    for chat_id in all_source_ids:
-        try:
-            async for msg in client.iter_messages(chat_id, offset_date=one_hour_ago, reverse=True):
-                source = config.NEWS_SOURCES.get(chat_id) or config.PROXY_SOURCES.get(chat_id)
-                
-                payload = {
-                    'source': source,
-                    'text': msg.text or "",
-                    'msg_obj': msg,
-                    'type': 'unknown'
-                }
-                
-                if chat_id in config.PROXY_SOURCES:
-                    payload['type'] = 'raw_proxy'
-                    if msg.file and msg.file.name:
-                        if any(msg.file.name.lower().endswith(ext) for ext in config.PROXY_FILE_EXTENSIONS):
-                            payload['file_name'] = msg.file.name.lower()
-                            payload['file_size'] = msg.file.size
-                
-                elif chat_id in config.NEWS_SOURCES:
-                    payload['type'] = 'raw_news'
-                    payload['is_heavy'] = bool(msg.video or msg.gif)
+        await pipeline.start_processors()
 
-                await pipeline.ingest(payload)
-                await asyncio.sleep(0.01)
-                
-            logger.info(f"✅ Backfill pushed for {chat_id}")
-        except Exception as e:
-            logger.error(f"Backfill Error {chat_id}: {e}")
+        @client.on(events.NewMessage())
+        @client.on(events.MessageEdited())   # <--- این خط اضافه شود
+        async def handler(event):
+            try:
+                chat_id = event.chat_id
+                payloads = _build_payloads_for_message(config, chat_id, event.message)
 
-    logger.info("✅ Backfill Complete. Live Mode ON.")
-    backfill_done.set()
+                # Discovery Logic
+                if not payloads:
+                    chat_title = "Unknown"
+                    if event.chat:
+                        if hasattr(event.chat, 'title'):
+                            chat_title = event.chat.title
+                        elif hasattr(event.chat, 'first_name'):
+                            chat_title = event.chat.first_name
 
-    @client.on(events.NewMessage())
-    @client.on(events.MessageEdited())   # <--- این خط اضافه شود
-    async def handler(event):
-        if not backfill_done.is_set(): return 
-        try:
-            chat_id = event.chat_id
-            
-            # Fast Check
-            is_proxy = chat_id in config.PROXY_SOURCES
-            is_news = chat_id in config.NEWS_SOURCES
-            
-# Discovery Logic
-            if not is_proxy and not is_news:
-                # اصلاح باگ: دریافت ایمن نام چت/کاربر
-                chat_title = "Unknown"
-                if event.chat:
-                    # اگر کانال یا گروه باشد، تایتل دارد
-                    if hasattr(event.chat, 'title'):
-                        chat_title = event.chat.title
-                    # اگر کاربر باشد، نام کوچک دارد
-                    elif hasattr(event.chat, 'first_name'):
-                        chat_title = event.chat.first_name
-                
-                await pipeline.ingest({'type': 'discovery', 'chat_id': chat_id, 'title': chat_title or "Unknown"})
-                return
-                
+                    await pipeline.ingest({'type': 'discovery', 'chat_id': chat_id, 'title': chat_title or "Unknown"})
+                    return
 
-            source = config.PROXY_SOURCES.get(chat_id) or config.NEWS_SOURCES.get(chat_id)
-            
-            payload = {
-                'source': source,
-                'text': event.message.text or "",
-                'msg_obj': event.message,
-                'type': 'raw_proxy' if is_proxy else 'raw_news'
-            }
-            
-            if is_proxy and event.message.file and event.message.file.name:
-                if any(event.message.file.name.lower().endswith(ext) for ext in config.PROXY_FILE_EXTENSIONS):
-                    payload['file_name'] = event.message.file.name.lower()
-                    payload['file_size'] = event.message.file.size
+                for payload in payloads:
+                    await pipeline.ingest(payload)
 
-            if is_news:
-                 payload['is_heavy'] = bool(event.message.video or event.message.gif)
+            except Exception as e:
+                logger.error(f"Handler Error: {e}")
 
-            await pipeline.ingest(payload)
-            
-        except Exception as e:
-            logger.error(f"Handler Error: {e}")
+        logger.info("⏳ Starting Backfill...")
+        one_hour_ago = datetime.now(timezone.utc) - timedelta(hours=1)
+        all_source_ids = list(dict.fromkeys(list(config.NEWS_SOURCES.keys()) + list(config.PROXY_SOURCES.keys())))
 
-    await client.run_until_disconnected()
+        if not all_source_ids: logger.warning("⚠️ No IDs in Config! Discovery Mode Active.")
+
+        for chat_id in all_source_ids:
+            try:
+                async for msg in client.iter_messages(chat_id, offset_date=one_hour_ago, reverse=True, limit=200):
+                    for payload in _build_payloads_for_message(config, chat_id, msg):
+                        await pipeline.ingest(payload)
+                    await asyncio.sleep(0.01)
+
+                logger.info(f"✅ Backfill pushed for {chat_id}")
+            except Exception as e:
+                logger.error(f"Backfill Error {chat_id}: {e}")
+
+        logger.info("✅ Backfill Complete. Live Mode ON.")
+        await client.run_until_disconnected()
+    finally:
+        await pipeline.stop()
+        if client.is_connected():
+            await client.disconnect()
+        db.close()
 
 if __name__ == "__main__":
     keep_alive()

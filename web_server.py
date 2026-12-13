@@ -1,3 +1,4 @@
+import os
 from flask import Flask
 from threading import Thread
 
@@ -8,8 +9,9 @@ def home():
     return "NewsRadar v6.4 System Online 🛰️"
 
 def run():
-    app.run(host='0.0.0.0', port=8080)
+    port = int(os.getenv("PORT") or "8080")
+    app.run(host='0.0.0.0', port=port)
 
 def keep_alive():
-    t = Thread(target=run)
+    t = Thread(target=run, daemon=True)
     t.start()
